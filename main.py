@@ -14,9 +14,9 @@ STATUS_FILE = "sent_prompts.json"
 MAX_HISTORY_LIMIT = 50000
 
 MAX_POSTS_PER_RUN = 10          # تعداد پست در هر اجرا
-MAX_CHECKS_PER_RUN = 80         # حداکثر تعداد پرامپتی که در یک اجرا بررسی می‌شود
+MAX_CHECKS_PER_RUN = 250        # سقف بررسی در هر اجرا (افزایش‌یافته برای جستجوی عمیق‌تر)
 SEND_DELAY_SECONDS = 4          # فاصله بین ارسال‌ها
-PAGES_PER_QUERY = 6             # هر صفحه ۳ نتیجه دارد
+PAGES_PER_QUERY = 25            # تعداد صفحات جستجو برای هر کلمه کلیدی (افزایش‌یافته)
 
 MAX_PROMPT_CHARS = 3900         # بلندتر از این در یک حباب جا نمی‌شود → رد می‌شود
 CAPTION_MAX_CHARS = 900         # تا این طول، متن داخل کپشن عکس می‌آید؛ بیشتر → پیام ریپلای
@@ -248,7 +248,7 @@ def iter_new_candidates(client, sent_set):
                 break
             offset = data.get("nextOffset", offset + len(entries))
             snapshot_id = data.get("snapshotId") or snapshot_id
-            time.sleep(0.5)
+            time.sleep(0.3)
 
 
 # ============================== متن کامل ==============================
