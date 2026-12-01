@@ -173,7 +173,6 @@ def parse_payload(result):
         try:
             return json.loads(text)
         except Exception:
-            # پاسخ get_inspiration یک جمله اول دارد و بعد JSON؛ از اولین { شروع می‌کنیم
             start = text.find("{")
             if start != -1:
                 try:
@@ -252,7 +251,7 @@ def collect_texts(obj, out):
 
 
 def fetch_full_prompt(client, item):
-    """متن کامل پرامپت را با get_inspiration می‌گیرد؛ در صورت شکست None."""
+    """متن کامل پرامپت را با get_inspiration می‌گیرد؛ در صورت شکست پشتبان را استفاده می‌کند."""
     try:
         result = client.call("get_inspiration", {"imageId": item["source_id"]})
     except Exception as e:
@@ -261,7 +260,6 @@ def fetch_full_prompt(client, item):
 
     payload = parse_payload(result)
 
-    # اولویت با فیلد «prompt»؛ فقط اگر نبود، بلندترین فیلد متنی
     if isinstance(payload, dict) and isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
         return payload["prompt"].strip()
 
@@ -270,7 +268,6 @@ def fetch_full_prompt(client, item):
     if texts:
         return max(texts, key=lambda kv: len(kv[1]))[1].strip()
 
-    print(f"   ⚠️ فیلد متن در پاسخ پیدا نشد. پاسخ خام: {json.dumps(result, ensure_ascii=False)[:800]}")
     return None
 
 
@@ -362,6 +359,12 @@ if __name__ == "__main__":
 
         print(f"📦 [{stats['checked']}] بررسی id={it['source_id']}")
         full = fetch_full_prompt(client, it)
+        
+        # اگر get_inspiration چیزی نیاورد یا خالی بود، از excerpt موجود در جستجو استفاده کن
+        if not full and it.get("excerpt"):
+            full = it["excerpt"]
+            print("   ℹ️ استفاده از متن excerpt موجود از جستجو به عنوان جایگزین.")
+
         time.sleep(0.3)
 
         if not full:
