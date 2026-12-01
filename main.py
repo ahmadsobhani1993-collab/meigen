@@ -4,6 +4,7 @@ import time
 import os
 import re
 import hashlib
+import html
 
 # ============================== تنظیمات ==============================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -50,14 +51,28 @@ def escape_html(text):
     return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
+def clean_text(text):
+    """پاکسازی و رفع به هم‌ریختگی انکودینگ کاراکترها"""
+    if not text:
+        return ""
+    try:
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', errors='ignore')
+        else:
+            text = text.encode('latin1', errors='ignore').decode('utf-8', errors='ignore')
+    except Exception:
+        pass
+    return " ".join(str(text).strip().split())
+
+
 def make_unique_key(item_id, prompt_text):
-    clean_prompt = " ".join(str(prompt_text).strip().split()).lower()
+    clean_prompt = clean_text(prompt_text).lower()
     raw = f"{str(item_id).strip()}::{clean_prompt}"
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
 def make_prompt_key(prompt_text):
-    clean_prompt = " ".join(str(prompt_text).strip().split()).lower()
+    clean_prompt = clean_text(prompt_text).lower()
     return "p:" + hashlib.sha256(clean_prompt.encode('utf-8')).hexdigest()
 
 
@@ -184,7 +199,6 @@ def parse_payload(result):
 
 # ============================== کاندیداها (تنبل) ==============================
 def iter_new_candidates(client, sent_set):
-    """آیتم‌های جدید را یکی‌یکی و فقط به اندازه نیاز از جستجو بیرون می‌دهد."""
     seen = set()
     for q in SEARCH_QUERIES:
         offset, snapshot_id = 0, None
@@ -205,7 +219,7 @@ def iter_new_candidates(client, sent_set):
             print(f"🔎 «{q}» صفحه {page+1} (offset {offset}) → {len(entries)} آیتم")
 
             for e in entries:
-                excerpt = e.get("promptExcerpt") or e.get("prompt")
+                excerpt = clean_text(e.get("promptExcerpt") or e.get("prompt"))
                 img = e.get("previewUrl")
                 item_id = e.get("id")
                 if not excerpt or not img or not item_id:
@@ -251,7 +265,6 @@ def collect_texts(obj, out):
 
 
 def fetch_full_prompt(client, item):
-    """متن کامل پرامپت را با get_inspiration می‌گیرد؛ در صورت شکست پشتبان را استفاده می‌کند."""
     try:
         result = client.call("get_inspiration", {"imageId": item["source_id"]})
     except Exception as e:
@@ -261,20 +274,19 @@ def fetch_full_prompt(client, item):
     payload = parse_payload(result)
 
     if isinstance(payload, dict) and isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
-        return payload["prompt"].strip()
+        return clean_text(payload["prompt"])
 
     texts = []
     collect_texts(payload, texts)
     if texts:
-        return max(texts, key=lambda kv: len(kv[1]))[1].strip()
+        return clean_text(max(texts, key=lambda kv: len(kv[1]))[1])
 
     return None
 
 
 # ============================== تلگرام ==============================
 def send_to_telegram(photo_url, prompt_text):
-    """اگر متن کوتاه باشد داخل کپشن، وگرنه عکس + یک پیام ریپلای. همیشه حداکثر دو پیام."""
-    prompt_text = prompt_text.strip()
+    prompt_text = clean_text(prompt_text)
     safe_prompt = escape_html(prompt_text)
     api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -360,16 +372,19 @@ if __name__ == "__main__":
         print(f"📦 [{stats['checked']}] بررسی id={it['source_id']}")
         full = fetch_full_prompt(client, it)
         
-        # اگر get_inspiration چیزی نیاورد یا خالی بود، از excerpt موجود در جستجو استفاده کن
-        if not full and it.get("excerpt"):
-            full = it["excerpt"]
-            print("   ℹ️ استفاده از متن excerpt موجود از جستجو به عنوان جایگزین.")
+        # استفاده از excerpt فقط به شرطی که کامل باشد و به ... ختم نشود
+        if (not full or len(full) < 30) and it.get("excerpt"):
+            excerpt_text = it["excerpt"]
+            if not excerpt_text.endswith("..."):
+                full = excerpt_text
+                print("   ℹ️ استفاده از متن excerpt کامل به عنوان جایگزین.")
 
+        full = clean_text(full)
         time.sleep(0.3)
 
-        if not full:
+        if not full or full.endswith("..."):
             stats["no_full"] += 1
-            print("   ⏭️ متن کامل گرفته نشد؛ ثبت نمی‌شود تا اجرای بعد دوباره امتحان شود.")
+            print("   ⏭️ متن کامل یا معتبر نیست (یا ناقص است)؛ رد شد تا بعداً بررسی شود.")
             continue
 
         if SKIP_REFERENCE_PROMPTS and REFERENCE_RE.search(full):
