@@ -4,7 +4,6 @@ import time
 import os
 import re
 import hashlib
-import html
 
 # ============================== تنظیمات ==============================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -14,9 +13,13 @@ STATUS_FILE = "sent_prompts.json"
 MAX_HISTORY_LIMIT = 50000
 
 MAX_POSTS_PER_RUN = 10          # تعداد پست در هر اجرا
-MAX_CHECKS_PER_RUN = 250        # سقف بررسی در هر اجرا (افزایش‌یافته برای جستجوی عمیق‌تر)
+MAX_CHECKS_PER_RUN = 250        # سقف بررسی در هر اجرا
 SEND_DELAY_SECONDS = 4          # فاصله بین ارسال‌ها
-PAGES_PER_QUERY = 25            # تعداد صفحات جستجو برای هر کلمه کلیدی (افزایش‌یافته)
+PAGES_PER_QUERY = 25            # تعداد صفحات جستجو برای هر کلمه کلیدی
+SEARCH_DELAY_SECONDS = 2        # فاصله بین صفحات جستجو
+SEARCH_RETRIES = 2              # تعداد تلاش برای هر صفحه
+RETRY_WAIT_SECONDS = 10         # مکث قبل از تلاش دوباره
+SHOW_SEARCH_SCHEMA = True       # یک بار پارامترهای جستجو را چاپ کن؛ بعداً False کن
 
 MAX_PROMPT_CHARS = 3900         # بلندتر از این در یک حباب جا نمی‌شود → رد می‌شود
 CAPTION_MAX_CHARS = 900         # تا این طول، متن داخل کپشن عکس می‌آید؛ بیشتر → پیام ریپلای
@@ -65,6 +68,18 @@ def clean_text(text):
     return " ".join(str(text).strip().split())
 
 
+def normalize_text(text):
+    """برای متن ارسالی: حروف را حفظ می‌کند و فقط انکودینگ خراب و فاصله‌ها را درست می‌کند."""
+    if not text:
+        return ""
+    text = str(text)
+    try:
+        text = text.encode('latin1').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return " ".join(text.split())
+
+
 def make_unique_key(item_id, prompt_text):
     clean_prompt = clean_text(prompt_text).lower()
     raw = f"{str(item_id).strip()}::{clean_prompt}"
@@ -84,8 +99,9 @@ def load_sent_prompts():
                 print(f"📖 سابقه خوانده شد: {len(set(data))} کلید ثبت شده است.")
                 return set(data), list(data)
         except Exception as e:
-            print(f"⚠️ خطا در خواندن سابقه: {e}")
-            return set(), []
+            # با سابقه خراب ادامه نده، وگرنه همه چیز دوباره ارسال و فایل بازنویسی می‌شود
+            print(f"❌ خطا در خواندن سابقه: {e}")
+            raise SystemExit(1)
     print("📖 فایل سابقه‌ای وجود ندارد، ایجاد فایل جدید...")
     return set(), []
 
@@ -122,8 +138,10 @@ class MCPClient:
     def _parse(self, res, req_id):
         ctype = res.headers.get("Content-Type", "")
         if "text/event-stream" in ctype:
+            # SSE همیشه UTF-8 است
+            res.encoding = "utf-8"
             last = None
-            for line in res.text.splitlines():
+            for line in res.text.split("\n"):
                 if line.startswith("data:"):
                     try:
                         msg = json.loads(line[5:].strip())
@@ -198,6 +216,23 @@ def parse_payload(result):
 
 
 # ============================== کاندیداها (تنبل) ==============================
+def search_page(client, args):
+    """یک صفحه جستجو؛ پاسخ خالی یا خطا را چاپ می‌کند و دوباره تلاش می‌کند."""
+    for attempt in range(1, SEARCH_RETRIES + 1):
+        try:
+            result = client.call("search_gallery", args) or {}
+            data = parse_payload(result)
+            if not result.get("isError") and isinstance(data, dict) and data.get("entries"):
+                return data
+            raw = json.dumps(result, ensure_ascii=False)[:400]
+            print(f"   ⚠️ پاسخ خالی یا خطا (تلاش {attempt}): {raw}")
+        except Exception as e:
+            print(f"   ❌ خطای جستجو (تلاش {attempt}): {e}")
+        if attempt < SEARCH_RETRIES:
+            time.sleep(RETRY_WAIT_SECONDS)
+    return {}
+
+
 def iter_new_candidates(client, sent_set):
     seen = set()
     for q in SEARCH_QUERIES:
@@ -208,35 +243,38 @@ def iter_new_candidates(client, sent_set):
             if snapshot_id:
                 args["snapshotId"] = snapshot_id
 
-            try:
-                result = client.call("search_gallery", args)
-            except Exception as e:
-                print(f"   ❌ خطا برای جستجوی «{q}» صفحه {page+1}: {e}")
-                break
-
-            data = parse_payload(result)
-            entries = (data.get("entries") or []) if isinstance(data, dict) else []
+            data = search_page(client, args)
+            entries = data.get("entries") or []
             print(f"🔎 «{q}» صفحه {page+1} (offset {offset}) → {len(entries)} آیتم")
 
+            old = incomplete = 0
             for e in entries:
-                excerpt = clean_text(e.get("promptExcerpt") or e.get("prompt"))
+                raw_excerpt = e.get("promptExcerpt") or e.get("prompt")
+                excerpt = normalize_text(raw_excerpt)
                 img = e.get("previewUrl")
                 item_id = e.get("id")
                 if not excerpt or not img or not item_id:
+                    incomplete += 1
                     continue
                 if ONLY_COMMUNITY and not str(item_id).startswith("community_"):
                     continue
 
                 id_key = "id:" + str(item_id).strip()
                 if id_key in seen:
+                    old += 1
                     continue
                 seen.add(id_key)
 
-                ukey = make_prompt_key(excerpt)
-                legacy = make_unique_key(item_id, excerpt)
+                # کلیدها به روش قبلی ساخته می‌شوند تا با سابقه موجود سازگار بمانند
+                key_text = clean_text(excerpt)
+                ukey = make_prompt_key(key_text)
+                if len(key_text) < 30:  # متن غیرلاتین: از خود متن کلید بساز
+                    ukey = "p:" + hashlib.sha256(excerpt.lower().encode("utf-8")).hexdigest()
+                legacy = make_unique_key(item_id, key_text)
                 img_key = "img:" + hashlib.sha256(img.encode()).hexdigest()
 
                 if any(k in sent_set for k in (ukey, legacy, id_key, img_key)):
+                    old += 1
                     continue
 
                 yield {
@@ -244,11 +282,16 @@ def iter_new_candidates(client, sent_set):
                     "excerpt": excerpt, "image_url": img, "source_id": item_id,
                 }
 
-            if not isinstance(data, dict) or not data.get("hasMore") or not entries:
+            if entries:
+                print(f"   ↳ تکراری={old} | ناقص={incomplete}")
+
+            if not data.get("hasMore") or not entries:
                 break
             offset = data.get("nextOffset", offset + len(entries))
             snapshot_id = data.get("snapshotId") or snapshot_id
-            time.sleep(0.3)
+            time.sleep(SEARCH_DELAY_SECONDS)
+
+        time.sleep(SEARCH_DELAY_SECONDS)
 
 
 # ============================== متن کامل ==============================
@@ -271,22 +314,26 @@ def fetch_full_prompt(client, item):
         print(f"   ❌ get_inspiration ناموفق: {e}")
         return None
 
+    if result and result.get("isError"):
+        print(f"   ❌ get_inspiration خطا داد: {json.dumps(result, ensure_ascii=False)[:400]}")
+        return None
+
     payload = parse_payload(result)
 
     if isinstance(payload, dict) and isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
-        return clean_text(payload["prompt"])
+        return normalize_text(payload["prompt"])
 
     texts = []
     collect_texts(payload, texts)
     if texts:
-        return clean_text(max(texts, key=lambda kv: len(kv[1]))[1])
+        return normalize_text(max(texts, key=lambda kv: len(kv[1]))[1])
 
     return None
 
 
 # ============================== تلگرام ==============================
 def send_to_telegram(photo_url, prompt_text):
-    prompt_text = clean_text(prompt_text)
+    prompt_text = normalize_text(prompt_text)
     safe_prompt = escape_html(prompt_text)
     api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -337,7 +384,7 @@ def send_to_telegram(photo_url, prompt_text):
 if __name__ == "__main__":
     if not TELEGRAM_BOT_TOKEN:
         print("❌ متغیر TELEGRAM_BOT_TOKEN تنظیم نشده است.")
-        exit(1)
+        raise SystemExit(1)
 
     print(f"⚙️ تنظیمات: پست در هر اجرا={MAX_POSTS_PER_RUN} | سقف بررسی={MAX_CHECKS_PER_RUN} | "
           f"سقف طول متن={MAX_PROMPT_CHARS} | حد کپشن={CAPTION_MAX_CHARS} | "
@@ -349,21 +396,25 @@ if __name__ == "__main__":
     client = MCPClient(MCP_URL, MEIGEN_API_TOKEN)
     try:
         client.initialize()
-        tool_names = [t["name"] for t in client.list_tools()]
+        tools = client.list_tools()
     except Exception as e:
         print(f"❌ اتصال به MCP ناموفق بود: {e}")
-        exit(0)
+        raise SystemExit(0)
 
+    tool_names = [t["name"] for t in tools]
     if "search_gallery" not in tool_names or "get_inspiration" not in tool_names:
         print(f"⚠️ ابزارهای لازم پیدا نشد. ابزارها: {tool_names}")
-        exit(0)
+        raise SystemExit(0)
+
+    if SHOW_SEARCH_SCHEMA:
+        for t in tools:
+            if t["name"] == "search_gallery":
+                print("🧩 پارامترهای search_gallery:")
+                print(json.dumps(t.get("inputSchema"), ensure_ascii=False, indent=2))
 
     stats = {"sent": 0, "failed": 0, "no_full": 0, "ref": 0, "too_long": 0, "checked": 0}
 
     for it in iter_new_candidates(client, sent_set):
-        if stats["sent"] >= MAX_POSTS_PER_RUN:
-            print(f"🛑 سقف ارسال این نوبت ({MAX_POSTS_PER_RUN}) تکمیل شد.")
-            break
         if stats["checked"] >= MAX_CHECKS_PER_RUN:
             print(f"🛑 سقف بررسی این نوبت ({MAX_CHECKS_PER_RUN}) تکمیل شد.")
             break
@@ -371,18 +422,18 @@ if __name__ == "__main__":
 
         print(f"📦 [{stats['checked']}] بررسی id={it['source_id']}")
         full = fetch_full_prompt(client, it)
-        
-        # استفاده از excerpt فقط به شرطی که کامل باشد و به ... ختم نشود
+
+        # استفاده از excerpt فقط به شرطی که کامل باشد و به ... یا … ختم نشود
         if (not full or len(full) < 30) and it.get("excerpt"):
             excerpt_text = it["excerpt"]
-            if not excerpt_text.endswith("..."):
+            if not excerpt_text.endswith(("...", "…")):
                 full = excerpt_text
                 print("   ℹ️ استفاده از متن excerpt کامل به عنوان جایگزین.")
 
-        full = clean_text(full)
+        # متن‌ها قبلاً با normalize_text مرتب شده‌اند
         time.sleep(0.3)
 
-        if not full or full.endswith("..."):
+        if not full or full.endswith(("...", "…")):
             stats["no_full"] += 1
             print("   ⏭️ متن کامل یا معتبر نیست (یا ناقص است)؛ رد شد تا بعداً بررسی شود.")
             continue
@@ -405,6 +456,10 @@ if __name__ == "__main__":
             print("   ✅ ارسال شد.")
             mark_done(it, sent_set, sent_list)
             stats["sent"] += 1
+            # همین‌جا متوقف شو تا بعد از پست آخر جستجوی اضافه انجام نشود
+            if stats["sent"] >= MAX_POSTS_PER_RUN:
+                print(f"🛑 سقف ارسال این نوبت ({MAX_POSTS_PER_RUN}) تکمیل شد.")
+                break
             time.sleep(SEND_DELAY_SECONDS)
         else:
             stats["failed"] += 1
