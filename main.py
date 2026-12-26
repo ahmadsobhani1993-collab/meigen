@@ -19,8 +19,9 @@ PAGES_PER_QUERY = 25            # تعداد صفحات جستجو برای هر
 SEARCH_DELAY_SECONDS = 2        # فاصله بین صفحات جستجو
 SEARCH_RETRIES = 2              # تعداد تلاش برای هر صفحه
 RETRY_WAIT_SECONDS = 10         # مکث قبل از تلاش دوباره
-SHOW_SEARCH_SCHEMA = True       # یک بار پارامترهای جستجو را چاپ کن؛ بعداً False کن
+SHOW_SEARCH_SCHEMA = False      # برای دیدن پارامترهای جستجو True کن
 
+MIN_PROMPT_CHARS = 100          # کوتاه‌تر از این رد می‌شود
 MAX_PROMPT_CHARS = 3900         # بلندتر از این در یک حباب جا نمی‌شود → رد می‌شود
 CAPTION_MAX_CHARS = 900         # تا این طول، متن داخل کپشن عکس می‌آید؛ بیشتر → پیام ریپلای
 SKIP_REFERENCE_PROMPTS = True   # پرامپت‌هایی که به عکس آپلودی نیاز دارند رد شوند
@@ -412,7 +413,7 @@ if __name__ == "__main__":
                 print("🧩 پارامترهای search_gallery:")
                 print(json.dumps(t.get("inputSchema"), ensure_ascii=False, indent=2))
 
-    stats = {"sent": 0, "failed": 0, "no_full": 0, "ref": 0, "too_long": 0, "checked": 0}
+    stats = {"sent": 0, "failed": 0, "no_full": 0, "ref": 0, "too_long": 0, "too_short": 0, "checked": 0}
 
     for it in iter_new_candidates(client, sent_set):
         if stats["checked"] >= MAX_CHECKS_PER_RUN:
@@ -436,6 +437,12 @@ if __name__ == "__main__":
         if not full or full.endswith(("...", "…")):
             stats["no_full"] += 1
             print("   ⏭️ متن کامل یا معتبر نیست (یا ناقص است)؛ رد شد تا بعداً بررسی شود.")
+            continue
+
+        if len(full) < MIN_PROMPT_CHARS:
+            stats["too_short"] += 1
+            print(f"   ⏭️ خیلی کوتاه است ({len(full)} < {MIN_PROMPT_CHARS})، رد شد.")
+            mark_done(it, sent_set, sent_list)
             continue
 
         if SKIP_REFERENCE_PROMPTS and REFERENCE_RE.search(full):
@@ -466,7 +473,7 @@ if __name__ == "__main__":
             print("   ❌ ارسال ناموفق (ثبت نمی‌شود، بار بعد دوباره امتحان می‌شود).")
 
     print(f"🏁 پایان: ارسال‌شده={stats['sent']} | ناموفق={stats['failed']} | بررسی‌شده={stats['checked']} | "
-          f"رد(مرجع)={stats['ref']} | رد(بیش از حد بلند)={stats['too_long']} | بدون متن کامل={stats['no_full']} | "
+          f"رد(مرجع)={stats['ref']} | رد(خیلی کوتاه)={stats['too_short']} | رد(بیش از حد بلند)={stats['too_long']} | بدون متن کامل={stats['no_full']} | "
           f"کل کلیدهای ذخیره‌شده={len(sent_list)}")
     if stats["sent"] == 0:
         print("💤 هیچ پرامپتی ارسال نشد.")
